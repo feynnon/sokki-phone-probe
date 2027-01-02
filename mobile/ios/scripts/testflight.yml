@@ -1,0 +1,109 @@
+# The iPhone app's TestFlight build on GitHub's macOS runner, for a Mac
+# without Xcode: `mobile/ios/scripts/push-probe.sh --testflight` pushes a
+# history-free snapshot to feynnon/sokki-phone-probe, branch testflight, with
+# this as its only workflow. It archives the app and its keyboard, signs them
+# with the team's Apple Distribution certificate and App Store profiles, and
+# uploads the build to App Store Connect, where it shows up in TestFlight.
+#
+# Repository secrets (from ~/.config/apple and ~/.config/sokki, never printed):
+#   IOS_DIST_P12, IOS_DIST_P12_PASS   certificate and key, base64 .p12
+#   IOS_PROFILE_APP, IOS_PROFILE_KEYBOARD   base64 .mobileprovision
+#   ASC_KEY, ASC_KEY_ID, ASC_ISSUER   App Store Connect API key (base64 .p8)
+name: testflight
+on:
+  push:
+    branches: [testflight]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  testflight:
+    # Xcode 27 and the iOS 27 SDK: App Store Connect takes nothing older from
+    # April 2027 (ITMS-90725). https://github.com/actions/runner-images/issues/15397
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      TEAM: HPJNFZ58Z3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Tools
+        run: |
+          brew install xcodegen
+          rustup target add aarch64-apple-ios
+          xcodebuild -version
+      - name: Page dependencies
+        run: cd mobile && bun install --frozen-lockfile
+      - name: Signing
+        env:
+          P12: ${{ secrets.IOS_DIST_P12 }}
+          P12_PASS: ${{ secrets.IOS_DIST_P12_PASS }}
+          PROFILE_APP: ${{ secrets.IOS_PROFILE_APP }}
+          PROFILE_KEYBOARD: ${{ secrets.IOS_PROFILE_KEYBOARD }}
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          set -euo pipefail
+          kc="$RUNNER_TEMP/sign.keychain-db"
+          kcpass="$(uuidgen)"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          base64 -d <<<"$P12" > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -k "$kc" -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/dist.p12"
+          dir="$HOME/Library/MobileDevice/Provisioning Profiles"
+          mkdir -p "$dir"
+          for p in APP KEYBOARD; do
+            var="PROFILE_$p"
+            base64 -d <<<"${!var}" > "$RUNNER_TEMP/$p.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/$p.mobileprovision" > "$RUNNER_TEMP/$p.plist"
+            uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/$p.plist")
+            name=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/$p.plist")
+            cp "$RUNNER_TEMP/$p.mobileprovision" "$dir/$uuid.mobileprovision"
+            echo "PROFILE_NAME_$p=$name" >> "$GITHUB_ENV"
+          done
+          mkdir -p "$RUNNER_TEMP/asc"
+          base64 -d <<<"$ASC_KEY" > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
+      - name: Archive
+        run: |
+          set -euo pipefail
+          cd mobile/ios && xcodegen --quiet
+          build=$(date -u +%Y%m%d%H%M)
+          echo "BUILD=$build" >> "$GITHUB_ENV"
+          xcodebuild archive -quiet -project Sokki.xcodeproj -scheme Sokki -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Sokki.xcarchive" \
+            -derivedDataPath build/archive \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            SOKKI_PROFILE_APP="$PROFILE_NAME_APP" SOKKI_PROFILE_KEYBOARD="$PROFILE_NAME_KEYBOARD" \
+            CURRENT_PROJECT_VERSION="$build"
+      - name: Export and upload to App Store Connect
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER: ${{ secrets.ASC_ISSUER }}
+        run: |
+          set -euo pipefail
+          opts="$RUNNER_TEMP/export.plist"
+          /usr/libexec/PlistBuddy -c "Add :method string app-store-connect" \
+            -c "Add :destination string upload" \
+            -c "Add :teamID string $TEAM" \
+            -c "Add :signingStyle string manual" \
+            -c "Add :signingCertificate string Apple Distribution" \
+            -c "Add :manageAppVersionAndBuildNumber bool false" \
+            -c "Add :uploadSymbols bool true" \
+            -c "Add :provisioningProfiles dict" \
+            -c "Add :provisioningProfiles:org.sokki.mobile string $PROFILE_NAME_APP" \
+            -c "Add :provisioningProfiles:org.sokki.mobile.keyboard string $PROFILE_NAME_KEYBOARD" \
+            "$opts"
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Sokki.xcarchive" \
+            -exportOptionsPlist "$opts" -exportPath "$RUNNER_TEMP/export" \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER"
+          echo "uploaded build $BUILD"
+      - name: Clean up
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign.keychain-db" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/asc" "$HOME/Library/MobileDevice/Provisioning Profiles"

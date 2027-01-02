@@ -1,0 +1,111 @@
+# The phone apps' test on GitHub's runners, for a Mac without Xcode or room
+# for it: mobile/ios/scripts/push-probe.sh pushes a history-free snapshot to
+# the public repo feynnon/sokki-phone-probe (branch ios-port) with this as
+# its only workflow.
+#   ios:     the iPhone app and keyboard build for the simulator and a
+#            device, keyboard-core's Rust tests, Tests/ on a simulator.
+#   android: the Android app builds after the shared-Rust split, the JNI
+#            functions are exported, the keyboard's unit tests, and a
+#            dictation through the keyboard on an emulator.
+name: phones
+on:
+  push:
+    branches: [ios-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Tools
+        run: |
+          brew install xcodegen
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          xcodebuild -version
+          xcrun simctl list devices available | grep -E 'iPhone' | head
+      - name: Page dependencies
+        run: cd mobile && bun install --frozen-lockfile
+      - name: keyboard-core tests (host)
+        run: cd mobile/ios/keyboard-core && cargo test --locked
+      - name: Build for a device (unsigned, Release)
+        run: |
+          cd mobile/ios && xcodegen --quiet
+          xcodebuild build -quiet -project Sokki.xcodeproj -scheme Sokki -configuration Release \
+            -destination 'generic/platform=iOS' -derivedDataPath build/device \
+            CODE_SIGNING_ALLOWED=NO
+      - name: UI tests on a simulator
+        if: success() || failure()
+        run: cd mobile/ios && SOKKI_SIM="${SOKKI_SIM:-iPhone 17 Pro}" scripts/test.sh
+      - name: Screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-shots
+          path: |
+            mobile/ios/build/shots
+          if-no-files-found: ignore
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - name: Tools
+        run: |
+          rustup target add x86_64-linux-android aarch64-linux-android
+          echo "NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> "$GITHUB_ENV"
+      - name: Page dependencies
+        run: cd mobile && bun install --frozen-lockfile
+      - name: Build (x86_64 for the emulator, arm64 for phones)
+        run: cd mobile && bun run tauri android build --debug --target x86_64 --target aarch64 --apk
+      - name: JNI functions exported
+        run: |
+          set -euo pipefail
+          NM="$(ls "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm)"
+          for so in $(find mobile/src-tauri/gen/android/app/build -name libmobile_lib.so); do
+            echo "$so"
+            syms="$("$NM" -D --defined-only "$so")"
+            for f in SokkiVoice_nativeWarmUp SokkiVoice_nativeStart SokkiVoice_nativePush \
+                     SokkiVoice_nativeStop SokkiVoice_nativePoll SokkiVoice_nativeLinkUp \
+                     SokkiVoice_nativeWords mobile_NoteCheck_nativeStatus; do
+              grep -q "Java_dev_verbatim_.*$f\$" <<<"$syms" || { echo "missing $f in $so"; exit 1; }
+            done
+          done
+      - name: Keyboard unit tests (typo fixing, spacing)
+        run: cd mobile/src-tauri/gen/android && ./gradlew --no-daemon :keyboard:testDebugUnitTest
+      - name: Speech model
+        run: |
+          curl -fL -o parakeet-ultra-Q8_0.gguf \
+            "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/39eeb55181f0d354fd934f06e92fd8d5037fed8e/parakeet-ultra-Q8_0.gguf"
+      - name: KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Dictation through the keyboard on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          ram-size: 4096M
+          disk-size: 6G
+          emulator-options: -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+          script: cd mobile && SOKKI_TRACE=1 scripts/android-keyboard-test.sh "$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -1)" ../parakeet-ultra-Q8_0.gguf ../probe-audio/dictation.wav meeting garden kitchen
+      - name: Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-shot
+          path: mobile/keyboard-test.*
+          if-no-files-found: ignore
